@@ -2,17 +2,20 @@
 """Ready to PR? - a small helper for beginner contributors.
 
 Current scope: foundation, Check 1 (branch), Check 2 (original project and
-behind), Check 3 (secret files), Check 4 (junk folders), and Check 5
-(conflict markers). The only Git command that changes anything is `git fetch`.
-Fix commands are only printed, never run.
+behind), Check 3 (secret files), Check 4 (junk folders), Check 5 (conflict
+markers), and optional AI advice with --ai. The only Git command that changes
+anything is `git fetch`. Fix commands are only printed, never run.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -22,6 +25,21 @@ FETCH_TIMEOUT_SECONDS = 30
 ALLOWED_ENV_NAMES = {".env.example", ".env.sample", ".env.template"}
 JUNK_FOLDER_NAMES = {"node_modules", "__pycache__"}
 SAFE_CI_PATH = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+# Easy to change: edit OPENROUTER_MODEL here or set it in .env next to this script.
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+OPENROUTER_TIMEOUT_SECONDS = 30
+AI_DOC_CHAR_LIMIT = 8000
+AI_COMMIT_CHAR_LIMIT = 4000
+AI_FILES_CHAR_LIMIT = 4000
+AI_SYSTEM_PROMPT = (
+    "You are a friendly pull request adviser for beginners. Use only the "
+    "provided CONTRIBUTING.md, branch name, commit messages, and changed file "
+    "names. Never ask for code. Reply with 3 to 6 short lines. Each line must "
+    "start with OK:, MISSING:, or UNSURE: followed by one short reason. Only "
+    "give advice."
+)
 
 
 @dataclass
@@ -703,6 +721,215 @@ def check_conflict_markers(base: BaseInfo) -> CheckResult:
     return CheckResult(name, "FAIL", what, why, fix)
 
 
+def read_env_file(path: Path) -> dict[str, str]:
+    """Read simple KEY=VALUE lines from a .env file without printing them."""
+    values: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return values
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        name, value = line.split("=", 1)
+        values[name.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def find_contributing_file(repo_root: Path) -> Path | None:
+    for candidate in (
+        repo_root / "CONTRIBUTING.md",
+        repo_root / ".github" / "CONTRIBUTING.md",
+        repo_root / "docs" / "CONTRIBUTING.md",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def clip_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "\n...[shortened]"
+
+
+def collect_ai_details(base_ref: str) -> tuple[dict[str, str] | None, str]:
+    """Collect only the guide, branch name, commit messages, and changed file names."""
+    top = run_git("rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        return None, "could not find the project folder"
+    repo_root = Path(top.stdout.strip())
+
+    contributing = find_contributing_file(repo_root)
+    if contributing is None:
+        return None, "no CONTRIBUTING.md found in the project root, .github, or docs"
+    try:
+        contributing_text = contributing.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, "could not read CONTRIBUTING.md"
+
+    branch_result = run_git("branch", "--show-current")
+    if branch_result.returncode != 0:
+        return None, "could not read the branch name"
+    branch = branch_result.stdout.strip() or "(detached HEAD)"
+
+    commits_result = run_git("log", "--reverse", "--format=%B", f"{base_ref}..HEAD")
+    if commits_result.returncode != 0:
+        return None, "could not read commit messages"
+    commits = commits_result.stdout.strip() or "(no new commits)"
+
+    changed_result = run_git("diff", "--name-only", base_ref, "--")
+    if changed_result.returncode != 0:
+        return None, "could not list changed file names"
+    changed = changed_result.stdout.strip() or "(no changed files)"
+
+    return {
+        "contributing": clip_text(contributing_text.strip(), AI_DOC_CHAR_LIMIT),
+        "branch": branch,
+        "commits": clip_text(commits, AI_COMMIT_CHAR_LIMIT),
+        "files": clip_text(changed, AI_FILES_CHAR_LIMIT),
+    }, ""
+
+
+def build_ai_payload(model: str, details: dict[str, str]) -> dict:
+    user_text = (
+        "CONTRIBUTING.md:\n"
+        + details["contributing"]
+        + "\n\nBranch name:\n"
+        + details["branch"]
+        + "\n\nCommit messages:\n"
+        + details["commits"]
+        + "\n\nChanged file names:\n"
+        + details["files"]
+    )
+    return {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": AI_SYSTEM_PROMPT},
+            {"role": "user", "content": user_text},
+        ],
+    }
+
+
+def call_openrouter(api_key: str, payload: dict) -> str:
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        OPENROUTER_URL,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "Ready to PR?",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(
+        request, timeout=OPENROUTER_TIMEOUT_SECONDS
+    ) as response:
+        return response.read().decode("utf-8", errors="replace")
+
+
+def parse_ai_reply(content: str) -> list[tuple[str, str]]:
+    items: list[tuple[str, str]] = []
+    for raw in content.splitlines():
+        line = re.sub(r"^[-*•]\s*", "", raw.strip().replace("**", ""))
+        match = re.match(r"^(OK|MISSING|UNSURE)\s*[:\-–]\s*(.+)$", line, re.IGNORECASE)
+        if match:
+            reason = " ".join(match.group(2).split())
+            if reason:
+                items.append((match.group(1).upper(), reason[:300]))
+    return items
+
+
+def run_ai_advice(base: BaseInfo) -> None:
+    """Optional bonus: ask OpenRouter for advice based on CONTRIBUTING.md."""
+    if base.base_ref is None:
+        print("AI advice: skipped - no base branch is available to compare with.")
+        return
+
+    details, error = collect_ai_details(base.base_ref)
+    if details is None:
+        print(f"AI advice: skipped - {error}.")
+        return
+
+    env = read_env_file(SCRIPT_PATH.parent / ".env")
+    api_key = env.get("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        print(
+            "AI advice: skipped - no OPENROUTER_API_KEY was found in .env "
+            "next to the script."
+        )
+        print("  Copy .env.example to .env next to the script and add your key.")
+        return
+
+    model = env.get("OPENROUTER_MODEL", "").strip() or OPENROUTER_MODEL
+    payload = build_ai_payload(model, details)
+
+    print("AI advice - this is what will be sent to OpenRouter (API key not shown):")
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    try:
+        answer = input("Send this to OpenRouter? Type yes or no: ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        print("Not sent. AI advice skipped.")
+        return
+
+    if answer.strip().lower() != "yes":
+        print("Not sent. AI advice skipped.")
+        return
+
+    print("Waiting for OpenRouter...")
+    try:
+        raw = call_openrouter(api_key, payload)
+    except urllib.error.HTTPError as http_error:
+        if http_error.code == 429:
+            print(
+                "AI advice: unavailable - OpenRouter limit reached (HTTP 429). "
+                "Try again later or change OPENROUTER_MODEL."
+            )
+        elif http_error.code in (401, 403):
+            print(
+                f"AI advice: unavailable - OpenRouter rejected the API key "
+                f"(HTTP {http_error.code})."
+            )
+        else:
+            print(
+                f"AI advice: unavailable - OpenRouter returned HTTP "
+                f"{http_error.code}. Try again or change OPENROUTER_MODEL."
+            )
+        return
+    except (urllib.error.URLError, TimeoutError, OSError):
+        print(
+            "AI advice: unavailable - could not reach OpenRouter "
+            "(check your internet connection)."
+        )
+        return
+    except Exception:
+        print("AI advice: unavailable - could not reach OpenRouter.")
+        return
+
+    try:
+        reply = json.loads(raw)
+        content = reply["choices"][0]["message"]["content"]
+        if not isinstance(content, str):
+            raise ValueError
+    except (ValueError, KeyError, IndexError, TypeError):
+        print("AI advice: could not read OpenRouter's reply.")
+        return
+
+    items = parse_ai_reply(content)
+    if not items:
+        print("AI advice: could not read the reply (expected OK, MISSING, or UNSURE lines).")
+        return
+
+    print("AI advice (advisory only):")
+    for status, reason in items:
+        print(f"  {status}: {reason}")
+
+
 def print_field(label: str, text: str) -> None:
     lines = text.splitlines() or [""]
     print(f"  {label} {lines[0]}")
@@ -768,6 +995,12 @@ def main() -> int:
         return 1
 
     print_results(results)
+    if "--ai" in sys.argv[1:]:
+        print()
+        try:
+            run_ai_advice(base)
+        except Exception:
+            print("AI advice: unavailable - could not run the AI check.")
     print()
     print_summary(results)
     return 0
