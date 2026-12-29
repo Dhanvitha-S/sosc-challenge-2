@@ -2,8 +2,9 @@
 """Ready to PR? - a small helper for beginner contributors.
 
 Current scope: foundation, Check 1 (branch), Check 2 (original project and
-behind), and Check 3 (secret files). The only Git command that changes
-anything is `git fetch`. Fix commands are only printed, never run.
+behind), Check 3 (secret files), Check 4 (junk folders), and Check 5
+(conflict markers). The only Git command that changes anything is `git fetch`.
+Fix commands are only printed, never run.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from pathlib import Path, PurePosixPath
 SCRIPT_PATH = Path(__file__).resolve()
 FETCH_TIMEOUT_SECONDS = 30
 ALLOWED_ENV_NAMES = {".env.example", ".env.sample", ".env.template"}
+JUNK_FOLDER_NAMES = {"node_modules", "__pycache__"}
 SAFE_CI_PATH = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
@@ -531,6 +533,176 @@ def check_secret_files(base: BaseInfo) -> CheckResult:
     return build_secret_result(findings, base.base_ref)
 
 
+def find_junk_folders(paths: set[str]) -> set[str]:
+    """Return the outermost node_modules or __pycache__ folder in each path."""
+    folders: set[str] = set()
+    for path in paths:
+        parts = PurePosixPath(path).parts
+        for index, part in enumerate(parts[:-1]):
+            if part in JUNK_FOLDER_NAMES:
+                folders.add("/".join(parts[: index + 1]))
+                break
+    return folders
+
+
+def check_junk_folders(base: BaseInfo) -> CheckResult:
+    """Check 4: the branch should not add tracked node_modules or __pycache__ folders."""
+    name = "Check 4 - Junk folders"
+
+    if base.base_ref is None:
+        return CheckResult(
+            name,
+            "WARN",
+            "Could not check for junk folders: no base branch is available to compare your new commits with.",
+            "Fix Check 2 above first, then run the tool again.",
+        )
+
+    head_files = files_in_tree("HEAD")
+    if head_files is None:
+        return CheckResult(
+            name,
+            "WARN",
+            "Could not check for junk folders (could not read the latest commit).",
+            "Make sure your branch has at least one commit, then run the check again.",
+        )
+
+    base_files = files_in_tree(base.base_ref)
+    if base_files is None:
+        return CheckResult(
+            name,
+            "WARN",
+            f'Could not check for junk folders (could not read the base branch "{base.base_ref}").',
+            "The tool could not read the base branch it compares your work with.",
+        )
+
+    new_folders = sorted(find_junk_folders(head_files) - find_junk_folders(base_files))
+    if not new_folders:
+        return CheckResult(
+            name,
+            "PASS",
+            "No tracked node_modules or __pycache__ folders were added by this branch.",
+        )
+
+    if len(new_folders) == 1:
+        what = f'This branch adds a tracked junk folder: "{new_folders[0]}".'
+    else:
+        lines = ["This branch adds these tracked junk folders:"]
+        lines.extend(f'- "{folder}"' for folder in new_folders)
+        what = "\n".join(lines)
+
+    why = (
+        "Folders like node_modules and __pycache__ hold downloaded or generated "
+        "files, not source code. They make the PR hard to review and should stay "
+        "out of Git."
+    )
+    fix = ["Run these commands from the repository's top folder."]
+    for folder in new_folders:
+        fix.append(f"  git rm -r --cached -- {path_for_command(folder)}")
+    line_phrase = "this line" if len(new_folders) == 1 else "these lines"
+    fix.append(f"  Add {line_phrase} to .gitignore (create the file if needed):")
+    for folder in new_folders:
+        fix.append(f"    {folder}/")
+    fix.append("  git add -- .gitignore")
+    fix.append('  git commit -m "Remove junk folders"')
+
+    return CheckResult(name, "FAIL", what, why, fix)
+
+
+def conflict_block_lines(text: str) -> list[int]:
+    """Return start line numbers of complete <<<<<<< / ======= / >>>>>>> blocks."""
+    blocks: list[int] = []
+    start = 0
+    stage = 0
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.startswith("<<<<<<<"):
+            start = number
+            stage = 1
+        elif stage == 1 and line.startswith("======="):
+            stage = 2
+        elif stage == 2 and line.startswith(">>>>>>>"):
+            blocks.append(start)
+            stage = 0
+    return blocks
+
+
+def check_conflict_markers(base: BaseInfo) -> CheckResult:
+    """Check 5: files changed by the branch should have no conflict markers."""
+    name = "Check 5 - Conflict markers"
+
+    if base.base_ref is None:
+        return CheckResult(
+            name,
+            "WARN",
+            "Could not check for conflict markers: no base branch is available to compare your changes with.",
+            "Fix Check 2 above first, then run the tool again.",
+        )
+
+    changed = run_git("diff", "--name-only", "-z", base.base_ref, "--")
+    if changed.returncode != 0:
+        return CheckResult(
+            name,
+            "WARN",
+            f"Could not check for conflict markers ({command_error(changed)}).",
+            "Git could not list the files changed by your branch.",
+        )
+
+    top = run_git("rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        return CheckResult(
+            name,
+            "WARN",
+            f"Could not check for conflict markers ({command_error(top)}).",
+            "Git could not find the top folder of the project.",
+        )
+    repo_root = Path(top.stdout.strip())
+
+    findings: list[tuple[str, int]] = []
+    for path in sorted({p for p in changed.stdout.split("\0") if p}):
+        full_path = repo_root / path
+        if not full_path.is_file():
+            continue
+        try:
+            text = full_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            return CheckResult(
+                name,
+                "WARN",
+                f'Could not check "{path}" for conflict markers ({error}).',
+                "The tool could not read that file.",
+            )
+        for line_number in conflict_block_lines(text):
+            findings.append((path, line_number))
+
+    if not findings:
+        return CheckResult(
+            name,
+            "PASS",
+            "No conflict markers were found in files changed by this branch.",
+        )
+
+    if len(findings) == 1:
+        path, line_number = findings[0]
+        what = f'Conflict markers were found in "{path}" at line {line_number}.'
+    else:
+        lines = [f"{len(findings)} conflict blocks were found in files changed by this branch:"]
+        lines.extend(f'- "{path}" at line {line_number}' for path, line_number in findings)
+        what = "\n".join(lines)
+
+    why = (
+        "Conflict markers like <<<<<<<, =======, and >>>>>>> are left over from "
+        "a merge. They are not valid code and should be removed before opening a PR."
+    )
+    fix = [
+        "Run these commands from the repository's top folder.",
+        "Open each file listed above and remove the conflict markers, keeping the code you want.",
+    ]
+    for path in sorted({path for path, _ in findings}):
+        fix.append(f"  git add -- {path_for_command(path)}")
+    fix.append('  git commit -m "Resolve conflict markers"')
+
+    return CheckResult(name, "FAIL", what, why, fix)
+
+
 def print_field(label: str, text: str) -> None:
     lines = text.splitlines() or [""]
     print(f"  {label} {lines[0]}")
@@ -589,6 +761,8 @@ def main() -> int:
         base = prepare_base()
         results.append(check_original_and_behind(base))
         results.append(check_secret_files(base))
+        results.append(check_junk_folders(base))
+        results.append(check_conflict_markers(base))
     except GitError as error:
         print(f"Error: {error}")
         return 1
