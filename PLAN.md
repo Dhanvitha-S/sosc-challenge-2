@@ -37,7 +37,7 @@ At the end a summary counts passed, warnings, and failed. The overall result is 
 ## Shared foundation
 
 - A `run_git()` helper runs Git with an argument list (no shell), captures output, uses a timeout, and gives a clear error if Git is missing.
-- Before checking anything, the tool confirms it is inside a Git working tree. If not, it prints a short message and exits without a traceback.
+- Before checking anything, the tool confirms it is inside a Git working tree. If not, it prints a short message and exits without a traceback. That message prints the script's full path, so its command works from any folder.
 - Small result and printing functions keep the five checks separate and easy to read.
 - Later checks share one way of finding the base:
   - Fetch `upstream` if it exists; otherwise fetch `origin` if it exists.
@@ -55,7 +55,7 @@ At the end a summary counts passed, warnings, and failed. The overall result is 
 - Any other branch -> PASS.
 - If Git cannot report the branch -> WARN with "Could not check ...".
 
-### Check 2 - Original project connected and behind (next)
+### Check 2 - Original project connected and behind (built)
 
 - Fetch the base remote as described above. A failed or timed-out fetch is a WARN; it never crashes the tool.
 - No `upstream` remote -> WARN explaining how to add and fetch it. The rest of the checks use `origin`.
@@ -116,7 +116,7 @@ This recipe must be tested in a separate practice repository before it is added 
 
 - [x] Phase 0: Foundation - Git helper, Git-project check, report printing, summary, non-Git message.
 - [x] Phase 1: Check 1 - Branch.
-- [ ] Phase 2: Check 2 - Upstream fetch, missing-upstream fallback to `origin`, behind check.
+- [x] Phase 2: Check 2 - Upstream fetch, missing-upstream fallback to `origin`, behind check.
 - [ ] Phase 3: Check 3 - Secrets. Test the `git reset --soft` recipe in a separate practice repo first.
 - [ ] Phase 4: Check 4 - Junk folders.
 - [ ] Phase 5: Check 5 - Conflict markers.
@@ -127,4 +127,4 @@ Each phase is tested in throwaway repositories before moving to the next one. Th
 
 ## Current scope
 
-Phase 0 and Phase 1 are built. Checks 2 to 5 are not built yet.
+Phases 0, 1, and 2 are built. Checks 3 to 5 are not built yet.
