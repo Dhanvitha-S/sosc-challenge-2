@@ -28,7 +28,7 @@ SAFE_CI_PATH = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 # Easy to change: edit OPENROUTER_MODEL here or set it in .env next to this script.
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+OPENROUTER_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 OPENROUTER_TIMEOUT_SECONDS = 30
 AI_DOC_CHAR_LIMIT = 8000
 AI_COMMIT_CHAR_LIMIT = 4000
