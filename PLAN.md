@@ -63,7 +63,7 @@ At the end a summary counts passed, warnings, and failed. The overall result is 
 - Count commits in the base that are not in the current branch. If there are any -> WARN, with commands to fetch and merge the real base branch.
 - If the fetch failed, do not claim the branch is up to date.
 
-### Check 3 - Secret files (later)
+### Check 3 - Secret files (built)
 
 - Compare every commit on the branch with the base, not just the latest commit.
 - Match file basenames, ignoring case:
@@ -84,7 +84,7 @@ The fix must remove it from the commits before pushing. The chosen method is `gi
 
 Trade-off: every commit from the secret commit onward is combined into that one new commit. This is acceptable for the simpler beginner workflow.
 
-This recipe must be tested in a separate practice repository before it is added to the tool. Do not test it in this project.
+This recipe was tested in a separate practice repository before it was added to the tool. The fake `.env` was gone from the branch history, the other work files stayed, and the local `.env` stayed on disk. It was also tested with a secret deleted in a later commit. Do not test this in the project folder.
 
 #### If the secret was already pushed
 
@@ -117,7 +117,7 @@ This recipe must be tested in a separate practice repository before it is added 
 - [x] Phase 0: Foundation - Git helper, Git-project check, report printing, summary, non-Git message.
 - [x] Phase 1: Check 1 - Branch.
 - [x] Phase 2: Check 2 - Upstream fetch, missing-upstream fallback to `origin`, behind check.
-- [ ] Phase 3: Check 3 - Secrets. Test the `git reset --soft` recipe in a separate practice repo first.
+- [x] Phase 3: Check 3 - Secrets. The `git reset --soft` recipe was tested in a separate practice repo first.
 - [ ] Phase 4: Check 4 - Junk folders.
 - [ ] Phase 5: Check 5 - Conflict markers.
 - [ ] Phase 6: Edge cases, full clean-run test, final summary behavior.
@@ -127,4 +127,4 @@ Each phase is tested in throwaway repositories before moving to the next one. Th
 
 ## Current scope
 
-Phases 0, 1, and 2 are built. Checks 3 to 5 are not built yet.
+Phases 0, 1, 2, and 3 are built. Checks 4 and 5 are not built yet.

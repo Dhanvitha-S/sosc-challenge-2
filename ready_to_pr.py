@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """Ready to PR? - a small helper for beginner contributors.
 
-Current scope: foundation, Check 1 (branch), and Check 2 (original project
-and behind). The only Git command that changes anything is `git fetch`.
-Fix commands are only printed, never run.
+Current scope: foundation, Check 1 (branch), Check 2 (original project and
+behind), and Check 3 (secret files). The only Git command that changes
+anything is `git fetch`. Fix commands are only printed, never run.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 SCRIPT_PATH = Path(__file__).resolve()
 FETCH_TIMEOUT_SECONDS = 30
+ALLOWED_ENV_NAMES = {".env.example", ".env.sample", ".env.template"}
+SAFE_CI_PATH = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
 @dataclass
@@ -38,6 +41,13 @@ class BaseInfo:
     base_ref: str | None = None
     fetch_ok: bool = True
     fetch_error: str = ""
+
+
+@dataclass
+class SecretFinding:
+    path: str
+    commit: str
+    pushed: bool
 
 
 class GitError(Exception):
@@ -317,14 +327,225 @@ def check_original_and_behind(base: BaseInfo) -> CheckResult:
     )
 
 
+def is_secret_file(path: str) -> bool:
+    """Match secret file names by basename, ignoring case."""
+    name = PurePosixPath(path).name.lower()
+    if name in ALLOWED_ENV_NAMES:
+        return False
+    if name == ".env" or name.startswith(".env."):
+        return True
+    return name.endswith((".pem", ".key")) or name == "id_rsa"
+
+
+def path_for_command(path: str) -> str:
+    if SAFE_CI_PATH.fullmatch(path):
+        return path
+    return '"' + path.replace('"', '\\"') + '"'
+
+
+def files_in_tree(ref: str) -> set[str] | None:
+    result = run_git(
+        "ls-tree", "-r", "--full-tree", "--name-only", "-z", ref
+    )
+    if result.returncode != 0:
+        return None
+    return {path for path in result.stdout.split("\0") if path}
+
+
+def commit_is_pushed(commit: str) -> bool:
+    """If Git cannot tell, treat the commit as pushed to stay safe."""
+    result = run_git("branch", "-r", "--contains", commit)
+    if result.returncode != 0:
+        return True
+    return bool(result.stdout.strip())
+
+
+def find_secret_files(base_ref: str) -> tuple[list[SecretFinding], str]:
+    """Return findings in commit order, plus an error message if reading failed."""
+    base_files = files_in_tree(base_ref)
+    if base_files is None:
+        return [], f'could not read the base branch "{base_ref}"'
+
+    commits = run_git(
+        "rev-list", "--reverse", "--topo-order", f"{base_ref}..HEAD"
+    )
+    if commits.returncode != 0:
+        return [], command_error(commits)
+
+    findings: list[SecretFinding] = []
+    seen_paths: set[str] = set()
+
+    for commit in commits.stdout.splitlines():
+        commit = commit.strip()
+        if not commit:
+            continue
+        files = files_in_tree(commit)
+        if files is None:
+            return [], f"could not read commit {commit[:7]}"
+        for path in sorted(files - base_files):
+            if path in seen_paths or not is_secret_file(path):
+                continue
+            seen_paths.add(path)
+            findings.append(SecretFinding(path, commit, commit_is_pushed(commit)))
+    return findings, ""
+
+
+def reset_target_for(commit: str, base_ref: str) -> str:
+    """Return the parent of the first bad commit, or the base if it has no parent."""
+    parent = run_git("rev-parse", "--verify", f"{commit}^")
+    if parent.returncode == 0 and parent.stdout.strip():
+        return parent.stdout.strip()
+    return base_ref
+
+
+def build_secret_result(findings: list[SecretFinding], base_ref: str) -> CheckResult:
+    name = "Check 3 - Secret files"
+    pushed = [finding for finding in findings if finding.pushed]
+    unpushed = [finding for finding in findings if not finding.pushed]
+
+    lead = ""
+    if pushed:
+        lead = "Change the key now. " if len(pushed) == 1 else "Change these keys now. "
+
+    if len(findings) == 1:
+        finding = findings[0]
+        state = "already pushed" if finding.pushed else "not pushed yet"
+        what = (
+            f'{lead}Secret file "{finding.path}" was committed in commit '
+            f"{finding.commit[:7]} and is {state}."
+        )
+    else:
+        lines = [lead + f"{len(findings)} secret files were committed on this branch:"]
+        for finding in pushed + unpushed:
+            state = "already pushed" if finding.pushed else "not pushed yet"
+            lines.append(
+                f'- "{finding.path}" (commit {finding.commit[:7]}, {state})'
+            )
+        what = "\n".join(lines)
+
+    key_word = "key" if len(pushed) == 1 else "keys"
+    if pushed and unpushed:
+        why = (
+            "A pushed secret may already be in other people's hands, and deleting "
+            "the file in a new commit does not remove it from old commits. Change "
+            f"the pushed {key_word} now. The unpushed secret commits can still be "
+            "removed from your branch before they are pushed."
+        )
+    elif pushed:
+        why = (
+            "Other people may already have a copy. Deleting the file in a new "
+            "commit does not remove it from the old commits, so changing the "
+            f"{key_word} is the only real fix for the leak."
+        )
+    else:
+        why = (
+            "Secret files should never be committed. Because this commit has not "
+            "been pushed yet, you can remove the file from your commits before it "
+            "leaves your computer. If you already pushed it another way, treat it "
+            "as pushed and change the key now."
+        )
+
+    fix: list[str] = []
+    if pushed:
+        key_action = "the key" if len(pushed) == 1 else "the keys"
+        key_object = "it" if len(pushed) == 1 else "them"
+        fix.append(
+            f"Change {key_action} now, before doing anything with Git: go to the "
+            f"service that issued {key_object} and revoke or rotate {key_object}."
+        )
+        fix.append("Run the Git commands from the repository's top folder.")
+        fix.append("Then stop tracking the pushed secret files in future commits:")
+        for finding in pushed:
+            path = path_for_command(finding.path)
+            fix.append(f"  git rm --cached --ignore-unmatch -- {path}")
+        line_phrase = "this line" if len(pushed) == 1 else "these lines"
+        fix.append(
+            f"  Add {line_phrase} to .gitignore (create the file if needed):"
+        )
+        for finding in pushed:
+            fix.append(f"    {finding.path}")
+        fix.append("  git add -- .gitignore")
+        fix.append('  git commit -m "Stop tracking secret files"')
+        fix.append(
+            "This does not remove the secret from old pushed commits. Rewriting "
+            "pushed history needs maintainer agreement; do not force-push a shared branch."
+        )
+
+    if unpushed:
+        if not pushed:
+            fix.append("Run these commands from the repository's top folder.")
+        fix.append("Remove the secret files that are not pushed yet from your commits:")
+        fix.append(
+            "This keeps the files on your laptop and combines the affected commits "
+            "and later work into one new commit."
+        )
+        target = reset_target_for(unpushed[0].commit, base_ref)
+        fix.append(f"  git reset --soft {target}")
+        paths = " ".join(path_for_command(finding.path) for finding in unpushed)
+        fix.append(f"  git rm --cached --ignore-unmatch -- {paths}")
+        line_phrase = "this line" if len(unpushed) == 1 else "these lines"
+        fix.append(
+            f"  Add {line_phrase} to .gitignore (create the file if needed):"
+        )
+        for finding in unpushed:
+            fix.append(f"    {finding.path}")
+        fix.append("  git add -- .gitignore")
+        fix.append('  git commit -m "My changes without secret files"')
+        if not pushed:
+            fix.append(
+                "If you already pushed this another way, treat it as pushed: "
+                "change the key now."
+            )
+
+    return CheckResult(name, "FAIL", what, why, fix)
+
+
+def check_secret_files(base: BaseInfo) -> CheckResult:
+    """Check 3: no secret files in any new commit on the branch."""
+    name = "Check 3 - Secret files"
+
+    if base.base_ref is None:
+        return CheckResult(
+            name,
+            "WARN",
+            "Could not check for secret files: no base branch is available to compare your new commits with.",
+            "Fix Check 2 above first, then run the tool again.",
+        )
+
+    findings, error = find_secret_files(base.base_ref)
+    if error:
+        return CheckResult(
+            name,
+            "WARN",
+            f"Could not check for secret files ({error}).",
+            "The tool could not read the commits or files it needs from Git. Check that your branch has at least one commit, then run the check again.",
+        )
+
+    if not findings:
+        return CheckResult(
+            name,
+            "PASS",
+            "No secret files were found in your new commits.",
+        )
+
+    return build_secret_result(findings, base.base_ref)
+
+
+def print_field(label: str, text: str) -> None:
+    lines = text.splitlines() or [""]
+    print(f"  {label} {lines[0]}")
+    for line in lines[1:]:
+        print(f"      {line}")
+
+
 def print_results(results: list[CheckResult]) -> None:
     for index, result in enumerate(results):
         if index:
             print()
         print(f"[{result.status}] {result.name}")
-        print(f"  What: {result.what}")
+        print_field("What:", result.what)
         if result.why:
-            print(f"  Why:  {result.why}")
+            print_field("Why: ", result.why)
         if result.fix:
             print("  Fix:")
             for command in result.fix:
@@ -367,6 +588,7 @@ def main() -> int:
         results = [check_branch()]
         base = prepare_base()
         results.append(check_original_and_behind(base))
+        results.append(check_secret_files(base))
     except GitError as error:
         print(f"Error: {error}")
         return 1
